@@ -73,6 +73,9 @@ app.use(passport.session());
 app.use(flash());
 app.use(loadWishlist);
 
+// Versioned JSON API for the native Android app. Existing EJS website routes remain unchanged.
+app.use("/api/v1", require("./routes/apiV1"));
+
 
 app.use((req, res, next) => {
     if (req.user && req.user.isActive === false) {
@@ -124,6 +127,11 @@ app.use((req, res, next) => {
 app.use((err, req, res, next) => {
     const statusCode = err.statusCode || err.status || 500;
     const message = err.message || "Something Went Wrong";
+
+    if (req.originalUrl.startsWith("/api/")) {
+        if (statusCode >= 500) console.error("API error:", err);
+        return res.status(statusCode).json({ success: false, message });
+    }
 
     res.status(statusCode);
     res.render("error", {
