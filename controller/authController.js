@@ -161,3 +161,6 @@ module.exports.logout = (req, res, next) => {
         res.redirect("/");
     });
 };
+
+// Shared with the versioned mobile API; the browser signup flow uses the same Firebase verification.
+module.exports.verifyFirebasePhoneToken = verifyFirebasePhoneToken;
