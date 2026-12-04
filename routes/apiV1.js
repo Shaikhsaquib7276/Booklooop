@@ -1,0 +1,510 @@
+const express = require("express");
+const mongoose = require("mongoose");
+const crypto = require("crypto");
+const multer = require("multer");
+const router = express.Router();
+
+const User = require("../models/user");
+const Book = require("../models/Book");
+const AcademicBook = require("../models/AcademicBook");
+const MobileRefreshToken = require("../models/MobileRefreshToken");
+const { storage } = require("../cloudConfig/cloudinary");
+const { userSchema, bookSchema } = require("../schemas");
+const { verifyFirebasePhoneToken } = require("../controller/authController");
+const { buildAcademicContextFilter, matchAcademicSubjectPair } = require("../utils/academicMatcher");
+const { signAccessToken, verifyAccessToken, hashRefreshToken } = require("../utils/mobileToken");
+const paymentController = require("../controller/paymentController");
+
+const REFRESH_TOKEN_DAYS = 30;
+const allowedConditions = ["New", "Like New", "Good", "Fair", "Poor"];
+const allowedRadii = [1, 5, 10, 20, 50];
+
+const upload = multer({
+    storage,
+    limits: { files: 8, fileSize: 5 * 1024 * 1024 },
+    fileFilter: (req, file, callback) => {
+        const allowedTypes = ["image/jpeg", "image/png", "image/webp"];
+        if (allowedTypes.includes(file.mimetype)) return callback(null, true);
+        callback(new Error("Only JPG, PNG, and WebP images are allowed."));
+    }
+});
+
+const clean = value => String(value ?? "").trim();
+const escapeRegex = value => String(value ?? "").replace(/[.*+?^$()|[\]\\]/g, "\\$&");
+
+function publicUser(user) {
+    if (!user) return null;
+    return {
+        id: String(user._id),
+        username: user.username,
+        email: user.email,
+        phone: user.phone || "",
+        city: user.city || "",
+        college: user.college || "",
+        degree: user.degree || "",
+        course: user.course || "",
+        academicYear: user.academicYear || "",
+        year: user.year || null,
+        semester: user.semester || null,
+        academicSubjects: Array.isArray(user.academicSubjects) ? user.academicSubjects : [],
+        accountType: user.accountType || "student",
+        shopName: user.shopName || "",
+        shopAddress: user.shopAddress || "",
+        role: user.role || "user",
+        profileImageUrl: user.profileImage?.url || ""
+    };
+}
+
+function imageUrl(url) {
+    const value = clean(url);
+    if (!value) return "https://booklooop.onrender.com/book.jpg";
+    if (/^https?:\/\//i.test(value)) return value;
+    return "https://booklooop.onrender.com" + (value.startsWith("/") ? value : "/" + value);
+}
+
+function publicBook(book) {
+    const owner = book.owner && typeof book.owner === "object" ? book.owner : null;
+    const image = book.image?.url || book.images?.[0]?.url || "/book.jpg";
+    return {
+        id: String(book._id),
+        title: book.title,
+        author: book.author,
+        description: book.description || "",
+        price: Number(book.price) || 0,
+        condition: book.condition || "Good",
+        category: book.category || "Other",
+        status: book.status || "Available",
+        stock: Number.isFinite(Number(book.stock)) ? Number(book.stock) : 1,
+        sellerType: book.sellerType || owner?.accountType || "student",
+        imageUrl: imageUrl(image),
+        images: (book.images || []).map(item => ({ url: imageUrl(item.url) })),
+        addressLine: book.addressLine || "",
+        location: book.location?.coordinates?.length === 2
+            ? { latitude: book.location.coordinates[1], longitude: book.location.coordinates[0] }
+            : null,
+        academicBook: book.academicBook && typeof book.academicBook === "object" ? {
+            id: String(book.academicBook._id),
+            subject: book.academicBook.subject || "",
+            subjectCode: book.academicBook.subjectCode || "",
+            semester: book.academicBook.semester || null
+        } : null,
+        seller: owner ? {
+            id: String(owner._id),
+            username: owner.username || "",
+            city: owner.city || "",
+            college: owner.college || "",
+            accountType: owner.accountType || "student",
+            shopName: owner.shopName || ""
+        } : null,
+        createdAt: book.createdAt || null
+    };
+}
+
+function asyncRoute(handler) {
+    return (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next);
+}
+
+function requireMobileAuth(req, res, next) {
+    const header = String(req.headers.authorization || "");
+    const match = header.match(/^Bearer\s+(.+)$/i);
+    const payload = match ? verifyAccessToken(match[1]) : null;
+    if (!payload) {
+        return res.status(401).json({ success: false, message: "Your session has expired. Please sign in again." });
+    }
+
+    return User.findById(payload.sub).then(user => {
+        if (!user || user.isActive === false) {
+            return res.status(401).json({ success: false, message: "This account is unavailable. Please sign in again." });
+        }
+        req.user = user;
+        next();
+    }).catch(next);
+}
+
+async function issueTokens(user) {
+    const refreshToken = crypto.randomBytes(48).toString("base64url");
+    await MobileRefreshToken.create({
+        user: user._id,
+        tokenHash: hashRefreshToken(refreshToken),
+        expiresAt: new Date(Date.now() + REFRESH_TOKEN_DAYS * 24 * 60 * 60 * 1000)
+    });
+    return {
+        accessToken: signAccessToken(user._id),
+        refreshToken,
+        tokenType: "Bearer",
+        expiresIn: 3600
+    };
+}
+
+function availableBookFilter() {
+    return {
+        $and: [
+            { $or: [{ status: "Available" }, { status: { $exists: false } }] },
+            { $or: [{ stock: { $gt: 0 } }, { stock: { $exists: false } }] }
+        ]
+    };
+}
+
+function haversineKm(lat1, lng1, lat2, lng2) {
+    const toRad = value => value * Math.PI / 180;
+    const dLat = toRad(lat2 - lat1);
+    const dLng = toRad(lng2 - lng1);
+    const a = Math.sin(dLat / 2) ** 2
+        + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
+    return 6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+router.get("/health", (req, res) => {
+    res.json({ success: true, service: "BookLoop API", version: "v1", status: "ok" });
+});
+
+// Mobile registration preserves BookLoop's existing Firebase phone-OTP requirement.
+router.post("/auth/register", asyncRoute(async (req, res) => {
+    const { error, value } = userSchema.validate(req.body, { abortEarly: true, convert: true });
+    if (error) return res.status(400).json({ success: false, message: error.details[0].message });
+
+    const idToken = clean(req.body.idToken);
+    const phone = clean(req.body.phone);
+    if (!idToken || !phone) {
+        return res.status(400).json({ success: false, message: "Verify your phone number with OTP before creating an account." });
+    }
+
+    let verifiedPhone;
+    try {
+        verifiedPhone = await verifyFirebasePhoneToken(idToken, phone);
+    } catch (error) {
+        return res.status(400).json({ success: false, message: error.message || "Phone verification failed." });
+    }
+
+    const username = clean(value.username);
+    const email = clean(value.email).toLowerCase();
+    const accountType = value.accountType === "shop" ? "shop" : "student";
+    const duplicate = await User.findOne({ $or: [{ username }, { email }] }).select("_id");
+    if (duplicate) return res.status(409).json({ success: false, message: "Username or email is already registered." });
+
+    const user = new User({
+        username,
+        email,
+        phone: verifiedPhone,
+        city: clean(value.city),
+        college: clean(value.college),
+        accountType,
+        degree: accountType === "student" ? clean(value.degree) : undefined,
+        course: accountType === "student" ? clean(value.course) : undefined,
+        academicYear: accountType === "student" ? clean(value.academicYear) : undefined,
+        year: accountType === "student" ? Number(value.year) : undefined,
+        semester: accountType === "student" ? Number(value.semester) : undefined,
+        shopName: accountType === "shop" ? clean(value.shopName) : undefined,
+        shopAddress: accountType === "shop" ? clean(value.shopAddress) : undefined
+    });
+
+    if (accountType === "shop") {
+        const lat = Number(value.shopLatitude);
+        const lng = Number(value.shopLongitude);
+        if (!user.shopName || !user.shopAddress || !Number.isFinite(lat) || !Number.isFinite(lng) ||
+            Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+            return res.status(400).json({ success: false, message: "Bookshops need a name, address and valid map coordinates." });
+        }
+        user.shopLocation = { type: "Point", coordinates: [lng, lat] };
+    }
+
+    const registeredUser = await User.register(user, value.password);
+    const tokens = await issueTokens(registeredUser);
+    return res.status(201).json({ success: true, data: { user: publicUser(registeredUser), ...tokens } });
+}));
+
+router.post("/auth/login", asyncRoute(async (req, res) => {
+    const identifier = clean(req.body.username || req.body.email);
+    const password = String(req.body.password || "");
+    if (!identifier || !password) {
+        return res.status(400).json({ success: false, message: "Enter your username/email and password." });
+    }
+
+    let username = identifier;
+    if (identifier.includes("@")) {
+        const account = await User.findOne({ email: identifier.toLowerCase() }).select("username");
+        if (!account) return res.status(401).json({ success: false, message: "Incorrect username/email or password." });
+        username = account.username;
+    }
+
+    const result = await new Promise(resolve => {
+        User.authenticate()(username, password, (error, user) => resolve({ error, user }));
+    });
+    if (result.error || !result.user || result.user.isActive === false) {
+        return res.status(401).json({ success: false, message: "Incorrect username/email or password." });
+    }
+
+    const tokens = await issueTokens(result.user);
+    return res.json({ success: true, data: { user: publicUser(result.user), ...tokens } });
+}));
+
+router.post("/auth/refresh", asyncRoute(async (req, res) => {
+    const refreshToken = clean(req.body.refreshToken);
+    if (!refreshToken) return res.status(400).json({ success: false, message: "Refresh token is required." });
+
+    const tokenHash = hashRefreshToken(refreshToken);
+    const record = await MobileRefreshToken.findOne({
+        tokenHash,
+        expiresAt: { $gt: new Date() }
+    }).populate("user");
+
+    if (!record || !record.user || record.user.isActive === false) {
+        return res.status(401).json({ success: false, message: "Refresh token is invalid or expired." });
+    }
+
+    await MobileRefreshToken.deleteOne({ _id: record._id });
+    const tokens = await issueTokens(record.user);
+    return res.json({ success: true, data: { user: publicUser(record.user), ...tokens } });
+}));
+
+router.post("/auth/logout", asyncRoute(async (req, res) => {
+    const refreshToken = clean(req.body.refreshToken);
+    if (refreshToken) {
+        await MobileRefreshToken.deleteOne({ tokenHash: hashRefreshToken(refreshToken) });
+    }
+    return res.json({ success: true, message: "Signed out successfully." });
+}));
+
+router.get("/auth/me", requireMobileAuth, (req, res) => {
+    res.json({ success: true, data: { user: publicUser(req.user) } });
+});
+
+router.get("/books/categories", asyncRoute(async (req, res) => {
+    const categories = await Book.distinct("category", availableBookFilter());
+    res.json({ success: true, data: { categories: categories.filter(Boolean).sort() } });
+}));
+
+router.get("/books", asyncRoute(async (req, res) => {
+    const q = clean(req.query.q).slice(0, 80);
+    const category = clean(req.query.category);
+    const condition = clean(req.query.condition);
+    const pageValue = Number.parseInt(req.query.page, 10);
+    const limitValue = Number.parseInt(req.query.limit, 10);
+    const page = Number.isFinite(pageValue) && pageValue > 0 ? Math.min(pageValue, 1000) : 1;
+    const limit = Number.isFinite(limitValue) && limitValue > 0 ? Math.min(limitValue, 40) : 20;
+
+    const filter = availableBookFilter();
+    if (category && category !== "All") filter.category = category;
+    if (allowedConditions.includes(condition)) filter.condition = condition;
+
+    if (q) {
+        const regex = new RegExp(escapeRegex(q), "i");
+        filter.$or = [{ title: regex }, { author: regex }, { category: regex }, { description: regex }];
+    }
+
+    const minPrice = Number(req.query.minPrice);
+    const maxPrice = Number(req.query.maxPrice);
+    if (clean(req.query.minPrice) && Number.isFinite(minPrice) && minPrice >= 0 ||
+        clean(req.query.maxPrice) && Number.isFinite(maxPrice) && maxPrice >= 0) {
+        filter.price = {};
+        if (clean(req.query.minPrice) && Number.isFinite(minPrice) && minPrice >= 0) filter.price.$gte = minPrice;
+        if (clean(req.query.maxPrice) && Number.isFinite(maxPrice) && maxPrice >= 0) filter.price.$lte = maxPrice;
+    }
+
+    let sort = { createdAt: -1 };
+    if (req.query.sort === "priceLow") sort = { price: 1 };
+    if (req.query.sort === "priceHigh") sort = { price: -1 };
+    if (req.query.sort === "az") sort = { title: 1 };
+
+    const [documents, total] = await Promise.all([
+        Book.find(filter).populate("owner", "username city college accountType shopName").populate("academicBook", "subject subjectCode semester")
+            .sort(sort).skip((page - 1) * limit).limit(limit).lean({ getters: true }),
+        Book.countDocuments(filter)
+    ]);
+
+    res.json({
+        success: true,
+        data: {
+            books: documents.map(publicBook),
+            page,
+            limit,
+            total,
+            totalPages: Math.max(1, Math.ceil(total / limit))
+        }
+    });
+}));
+
+router.get("/books/:id", asyncRoute(async (req, res) => {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+        return res.status(400).json({ success: false, message: "Invalid book ID." });
+    }
+    const book = await Book.findById(req.params.id)
+        .populate("owner", "username city college accountType shopName")
+        .populate("academicBook", "subject subjectCode semester title")
+        .lean({ getters: true });
+    if (!book) return res.status(404).json({ success: false, message: "Book not found." });
+    res.json({ success: true, data: { book: publicBook(book) } });
+}));
+
+router.get("/me/wishlist", requireMobileAuth, asyncRoute(async (req, res) => {
+    const user = await User.findById(req.user._id)
+        .populate({ path: "wishlist", populate: { path: "owner", select: "username city college accountType shopName" } })
+        .lean();
+    res.json({ success: true, data: { books: (user?.wishlist || []).map(publicBook) } });
+}));
+
+router.put("/me/wishlist/:bookId", requireMobileAuth, asyncRoute(async (req, res) => {
+    if (!mongoose.isValidObjectId(req.params.bookId)) return res.status(400).json({ success: false, message: "Invalid book ID." });
+    const book = await Book.findById(req.params.bookId).select("_id");
+    if (!book) return res.status(404).json({ success: false, message: "Book not found." });
+    await User.updateOne({ _id: req.user._id }, { $addToSet: { wishlist: book._id } });
+    res.json({ success: true, message: "Book saved to wishlist." });
+}));
+
+router.delete("/me/wishlist/:bookId", requireMobileAuth, asyncRoute(async (req, res) => {
+    if (!mongoose.isValidObjectId(req.params.bookId)) return res.status(400).json({ success: false, message: "Invalid book ID." });
+    await User.updateOne({ _id: req.user._id }, { $pull: { wishlist: req.params.bookId } });
+    res.json({ success: true, message: "Book removed from wishlist." });
+}));
+
+router.get("/me/listings", requireMobileAuth, asyncRoute(async (req, res) => {
+    const books = await Book.find({ owner: req.user._id })
+        .populate("owner", "username city college accountType shopName")
+        .sort({ createdAt: -1 }).lean({ getters: true });
+    res.json({ success: true, data: { books: books.map(publicBook) } });
+}));
+
+router.post("/books", requireMobileAuth, upload.fields([
+    { name: "image", maxCount: 1 },
+    { name: "images", maxCount: 8 }
+]), asyncRoute(async (req, res) => {
+    const { error, value } = bookSchema.validate(req.body, { abortEarly: true, convert: true });
+    if (error) return res.status(400).json({ success: false, message: error.details[0].message });
+
+    const latitude = Number(value.latitude);
+    const longitude = Number(value.longitude);
+    if (!Number.isFinite(latitude) || !Number.isFinite(longitude) ||
+        Math.abs(latitude) > 90 || Math.abs(longitude) > 180) {
+        return res.status(400).json({ success: false, message: "Enter valid pickup coordinates." });
+    }
+    if (!allowedConditions.includes(value.condition)) {
+        return res.status(400).json({ success: false, message: "Choose a valid book condition." });
+    }
+
+    const files = [...(req.files?.images || [])];
+    if (req.files?.image?.[0]) files.unshift(req.files.image[0]);
+    const sellerType = req.user.accountType === "shop" ? "shop" : "student";
+    const book = new Book({
+        title: clean(value.title),
+        author: clean(value.author),
+        description: clean(value.description),
+        price: Number(value.price),
+        condition: value.condition,
+        category: clean(value.category),
+        addressLine: clean(value.addressLine),
+        owner: req.user._id,
+        sellerType,
+        stock: sellerType === "shop" ? Math.max(1, Number.parseInt(req.body.stock, 10) || 1) : 1,
+        status: "Available",
+        location: { type: "Point", coordinates: [longitude, latitude] },
+        image: files.length ? { url: files[0].path, filename: files[0].filename } : { url: "/book.jpg" },
+        images: files.map(file => ({ url: file.path, filename: file.filename }))
+    });
+    await book.save();
+    const populated = await Book.findById(book._id).populate("owner", "username city college accountType shopName").lean({ getters: true });
+    res.status(201).json({ success: true, data: { book: publicBook(populated) } });
+}));
+
+router.get("/academic/books", requireMobileAuth, asyncRoute(async (req, res) => {
+    const user = req.user;
+    if (user.accountType !== "student") return res.status(403).json({ success: false, message: "Academic Finder is available for student accounts." });
+
+    const subjects = Array.isArray(user.academicSubjects)
+        ? user.academicSubjects.map(item => ({ subject: clean(item.subject), subjectCode: clean(item.subjectCode) }))
+            .filter(item => item.subject && item.subjectCode)
+        : [];
+    const profileComplete = Boolean(user.college && user.degree && user.course && user.academicYear &&
+        Number.isInteger(user.year) && Number.isInteger(user.semester) && subjects.length);
+
+    if (!profileComplete) {
+        return res.json({ success: true, data: { profileComplete: false, message: "Complete your college, course, year, semester, and subject details in your profile.", subjects: [] } });
+    }
+
+    const academicRows = await AcademicBook.find(buildAcademicContextFilter(user, true))
+        .sort({ subject: 1, title: 1 }).lean();
+    const matchedRows = academicRows.filter(row => subjects.some(item => matchAcademicSubjectPair(item, row).matched));
+    const ids = matchedRows.map(row => row._id);
+    const sourceBookIds = matchedRows.map(row => row.sourceBook).filter(Boolean);
+    const availability = availableBookFilter();
+    const listingOr = [];
+    if (ids.length) listingOr.push({ academicBook: { $in: ids } });
+    if (sourceBookIds.length) listingOr.push({ _id: { $in: sourceBookIds } });
+
+    const listings = listingOr.length
+        ? await Book.find({ ...availability, $or: listingOr })
+            .populate("owner", "username city college accountType shopName")
+            .sort({ price: 1 }).lean({ getters: true })
+        : [];
+
+    const rows = matchedRows.map(row => {
+        const rowListings = listings.filter(book =>
+            String(book.academicBook || "") === String(row._id) ||
+            String(row.sourceBook || "") === String(book._id)
+        );
+        return {
+            id: String(row._id),
+            subject: row.subject,
+            subjectCode: row.subjectCode || "",
+            title: row.title,
+            author: row.author || "",
+            edition: row.edition || "",
+            type: row.type || "Prescribed",
+            available: rowListings.length > 0,
+            listings: rowListings.map(publicBook)
+        };
+    });
+
+    res.json({ success: true, data: { profileComplete: true, summary: {
+        required: rows.length,
+        available: rows.filter(row => row.available).length,
+        unavailable: rows.filter(row => !row.available).length
+    }, subjects: rows } });
+}));
+
+router.get("/nearby-books", asyncRoute(async (req, res) => {
+    const lat = Number(req.query.lat);
+    const lng = Number(req.query.lng);
+    const radiusValue = Number.parseInt(req.query.radius, 10);
+    const radius = allowedRadii.includes(radiusValue) ? radiusValue : 10;
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180 ||
+        req.query.lat === undefined || req.query.lng === undefined) {
+        return res.status(400).json({ success: false, message: "Valid latitude and longitude are required. Location permission is only requested when you open Nearby." });
+    }
+
+    const filter = {
+        ...availableBookFilter(),
+        location: {
+            $near: {
+                $geometry: { type: "Point", coordinates: [lng, lat] },
+                $maxDistance: radius * 1000
+            }
+        }
+    };
+    const q = clean(req.query.q).slice(0, 80);
+    if (q) filter.title = new RegExp(escapeRegex(q), "i");
+
+    const books = await Book.find(filter).populate("owner", "username city college accountType shopName")
+        .limit(50).lean({ getters: true });
+
+    res.json({
+        success: true,
+        data: {
+            radiusKm: radius,
+            books: books.map(book => {
+                const result = publicBook(book);
+                const coordinates = book.location?.coordinates || [];
+                result.distanceKm = coordinates.length === 2
+                    ? Number(haversineKm(lat, lng, coordinates[1], coordinates[0]).toFixed(2))
+                    : null;
+                return result;
+            })
+        }
+    });
+}));
+
+// Reuse the existing server-side verified payment logic. Payment status and prices
+// are always checked by BookLoop's backend; the Android client never receives secrets.
+router.post("/payments/razorpay/order", requireMobileAuth, paymentController.createOrder);
+router.post("/payments/razorpay/verify", requireMobileAuth, paymentController.verifyPayment);
+
+module.exports = router;
