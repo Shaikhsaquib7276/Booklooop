@@ -860,6 +860,59 @@ router.post("/me/academic-books/:id/relist", requireMobileAuth, asyncRoute(async
     res.status(201).json({ success: true, data: { book: publicBook(await Book.findById(book._id).populate("owner", "username city college accountType shopName").lean({ getters: true })) } });
 }));
 
+
+router.get("/admin/academic", requireMobileAuth, requireAdmin, asyncRoute(async (req, res) => {
+    const [pending, verified, rejected] = await Promise.all([
+        AcademicBook.find({ verificationStatus: "pending", active: true }).populate("submittedBy", "username email college course").populate("sourceBook", "title price").sort({ createdAt: -1 }).lean(),
+        AcademicBook.find({ verificationStatus: "verified", active: true }).sort({ college: 1, course: 1, semester: 1, subject: 1 }).limit(500).lean(),
+        AcademicBook.find({ verificationStatus: "rejected" }).sort({ updatedAt: -1 }).limit(100).lean()
+    ]);
+    const shape = item => ({
+        id: String(item._id), college: item.college, degree: item.degree, course: item.course,
+        academicYear: item.academicYear, year: item.year, semester: item.semester,
+        subject: item.subject, subjectCode: item.subjectCode, title: item.title,
+        author: item.author, isbn: item.isbn, edition: item.edition, type: item.type,
+        verificationStatus: item.verificationStatus, active: item.active,
+        submittedBy: item.submittedBy ? { username: item.submittedBy.username, email: item.submittedBy.email } : null,
+        sourceBookTitle: item.sourceBook?.title || ""
+    });
+    res.json({ success: true, data: { pending: pending.map(shape), verified: verified.map(shape), rejected: rejected.map(shape) } });
+}));
+
+router.put("/admin/academic/:id/verify", requireMobileAuth, requireAdmin, asyncRoute(async (req, res) => {
+    if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ success: false, message: "Invalid academic record ID." });
+    const record = await AcademicBook.findById(req.params.id);
+    if (!record) return res.status(404).json({ success: false, message: "Academic submission not found." });
+    record.verificationStatus = "verified";
+    record.active = true;
+    record.verifiedBy = req.user._id;
+    record.verifiedAt = new Date();
+    await record.save();
+    res.json({ success: true, message: "Academic record verified." });
+}));
+
+router.put("/admin/academic/:id/reject", requireMobileAuth, requireAdmin, asyncRoute(async (req, res) => {
+    if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ success: false, message: "Invalid academic record ID." });
+    const record = await AcademicBook.findById(req.params.id);
+    if (!record) return res.status(404).json({ success: false, message: "Academic submission not found." });
+    record.verificationStatus = "rejected";
+    record.active = false;
+    record.verifiedBy = req.user._id;
+    record.verifiedAt = new Date();
+    await record.save();
+    res.json({ success: true, message: "Academic record rejected." });
+}));
+
+router.delete("/admin/academic/:id", requireMobileAuth, requireAdmin, asyncRoute(async (req, res) => {
+    if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ success: false, message: "Invalid academic record ID." });
+    const record = await AcademicBook.findById(req.params.id);
+    if (!record) return res.status(404).json({ success: false, message: "Academic record not found." });
+    record.active = false;
+    await record.save();
+    await BookRequest.updateMany({ academicBook: record._id, status: { $in: ["Open", "Matched"] } }, { $set: { status: "Cancelled", matchedBook: null, matchedAt: null } });
+    res.json({ success: true, message: "Academic record archived and active requests closed." });
+}));
+
 router.get("/admin/dashboard", requireMobileAuth, requireAdmin, asyncRoute(async (req, res) => {
     const [bookCount, userCount, orderCount, soldCount, paidOrders] = await Promise.all([
         Book.countDocuments(), User.countDocuments(), Order.countDocuments(),
