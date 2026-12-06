@@ -1,0 +1,48 @@
+name: BookLoop Mobile API Checks
+
+on:
+  push:
+    branches: [ "main" ]
+    paths:
+      - "app.js"
+      - "routes/apiV1.js"
+      - "utils/mobileToken.js"
+      - "models/MobileRefreshToken.js"
+      - "controller/authController.js"
+      - "package.json"
+      - "package-lock.json"
+      - ".github/workflows/mobile-api-checks.yml"
+  pull_request:
+    branches: [ "main" ]
+    paths:
+      - "app.js"
+      - "routes/apiV1.js"
+      - "utils/mobileToken.js"
+      - "models/MobileRefreshToken.js"
+      - "controller/authController.js"
+      - "package.json"
+      - "package-lock.json"
+      - ".github/workflows/mobile-api-checks.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Check mobile API JavaScript syntax
+        run: |
+          node --check app.js
+          node --check routes/apiV1.js
+          node --check utils/mobileToken.js
+          node --check models/MobileRefreshToken.js
+          node --check controller/authController.js
+      - name: Run existing backend tests
+        run: npm test
