@@ -411,6 +411,48 @@ router.post("/books", requireMobileAuth, upload.fields([
     res.status(201).json({ success: true, data: { book: publicBook(populated) } });
 }));
 
+
+router.put("/books/:id", requireMobileAuth, upload.fields([
+    { name: "image", maxCount: 1 },
+    { name: "images", maxCount: 8 }
+]), asyncRoute(async (req, res) => {
+    if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ success: false, message: "Invalid book ID." });
+    const book = await Book.findOne({ _id: req.params.id, owner: req.user._id });
+    if (!book) return res.status(404).json({ success: false, message: "Your listing was not found." });
+    const { error, value } = bookSchema.validate(req.body, { abortEarly: true, convert: true });
+    if (error) return res.status(400).json({ success: false, message: error.details[0].message });
+    if (!allowedConditions.includes(value.condition)) return res.status(400).json({ success: false, message: "Choose a valid book condition." });
+    const latitude = Number(value.latitude), longitude = Number(value.longitude);
+    if (!Number.isFinite(latitude) || !Number.isFinite(longitude) || Math.abs(latitude) > 90 || Math.abs(longitude) > 180) {
+        return res.status(400).json({ success: false, message: "Enter valid pickup coordinates." });
+    }
+    for (const key of ["title", "author", "description", "category", "addressLine"]) book[key] = clean(value[key]);
+    book.price = Number(value.price);
+    book.condition = value.condition;
+    book.location = { type: "Point", coordinates: [longitude, latitude] };
+    book.sellerType = req.user.accountType === "shop" ? "shop" : "student";
+    book.stock = book.sellerType === "shop" ? Math.max(0, Number.parseInt(req.body.stock, 10) || 0) : (book.status === "Sold" ? 0 : 1);
+    const files = [...(req.files?.images || [])];
+    if (req.files?.image?.[0]) files.unshift(req.files.image[0]);
+    if (files.length) {
+        book.image = { url: files[0].path, filename: files[0].filename };
+        book.images = files.map(file => ({ url: file.path, filename: file.filename }));
+    }
+    await book.save();
+    const updated = await Book.findById(book._id).populate("owner", "username city college accountType shopName").lean({ getters: true });
+    res.json({ success: true, data: { book: publicBook(updated) } });
+}));
+
+router.delete("/books/:id", requireMobileAuth, asyncRoute(async (req, res) => {
+    if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ success: false, message: "Invalid book ID." });
+    const book = await Book.findOne({ _id: req.params.id, owner: req.user._id });
+    if (!book) return res.status(404).json({ success: false, message: "Your listing was not found." });
+    await BookRequest.updateMany({ matchedBook: book._id, status: "Matched" }, { $set: { status: "Open", matchedBook: null, matchedAt: null } });
+    await Book.deleteOne({ _id: book._id });
+    await Reservation.deleteMany({ book: book._id });
+    res.json({ success: true, message: "Listing deleted successfully." });
+}));
+
 router.get("/academic/books", requireMobileAuth, asyncRoute(async (req, res) => {
     const user = req.user;
     if (user.accountType !== "student") return res.status(403).json({ success: false, message: "Academic Finder is available for student accounts." });
