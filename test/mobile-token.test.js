@@ -14,8 +14,9 @@ test("mobile access token contains the expected user and access type", () => {
 
 test("mobile access token rejects modified signatures", () => {
     const token = signAccessToken("507f1f77bcf86cd799439011");
-    const altered = token.slice(0, -1) + (token.endsWith("a") ? "b" : "a");
-    assert.equal(verifyAccessToken(altered), null);
+    const parts = token.split(".");
+    parts[2] = (parts[2][0] === "a" ? "b" : "a") + parts[2].slice(1);
+    assert.equal(verifyAccessToken(parts.join(".")), null);
 });
 
 test("mobile access token rejects malformed and non-token input", () => {
