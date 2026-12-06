@@ -10,6 +10,7 @@ on:
       - "models/MobileRefreshToken.js"
       - "controller/authController.js"
       - "test/smart-semester.test.js"
+      - "test/mobile-token.test.js"
       - "package.json"
       - "package-lock.json"
       - ".github/workflows/mobile-api-checks.yml"
