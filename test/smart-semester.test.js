@@ -45,6 +45,7 @@ test("academic matcher recognizes a complete seller mapping", () => {
         year: 3,
         semester: 5,
         subject: "Database Management Systems",
+        subjectCode: "CS501",
         title: "Database System Concepts"
     }), true);
 });
