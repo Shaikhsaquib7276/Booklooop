@@ -12,6 +12,8 @@ const Reservation = require("../models/Reservation");
 const BookExchange = require("../models/BookExchange");
 const Notification = require("../models/Notification");
 const Order = require("../models/Order");
+const BookRequest = require("../models/BookRequest");
+const StudentBook = require("../models/StudentBook");
 const { storage } = require("../cloudConfig/cloudinary");
 const { userSchema, bookSchema } = require("../schemas");
 const { verifyFirebasePhoneToken } = require("../controller/authController");
@@ -787,6 +789,76 @@ router.post("/exchanges/:id/confirm", requireMobileAuth, asyncRoute(async (req, 
     res.json({ success: true, data: { exchange: publicExchange(exchange) } });
 }));
 
+
+
+router.post("/academic/requests/:academicBookId", requireMobileAuth, asyncRoute(async (req, res) => {
+    if (req.user.accountType !== "student") return res.status(403).json({ success: false, message: "Student account required." });
+    if (!mongoose.isValidObjectId(req.params.academicBookId)) return res.status(400).json({ success: false, message: "Invalid academic book ID." });
+    const academicBook = await AcademicBook.findOne({ _id: req.params.academicBookId, active: true, verificationStatus: "verified" });
+    if (!academicBook) return res.status(404).json({ success: false, message: "Verified academic book not found." });
+    const existing = await BookRequest.findOne({ student: req.user._id, academicBook: academicBook._id, status: { $in: ["Open", "Matched"] } });
+    if (existing) return res.status(409).json({ success: false, message: "You already have an active request." });
+    const query = {
+        $and: [{ $or: [{ status: "Available" }, { status: { $exists: false } }] }, { $or: [{ stock: { $gt: 0 } }, { stock: { $exists: false } }] }],
+        owner: { $ne: req.user._id },
+        $or: [{ academicBook: academicBook._id }, { _id: academicBook.sourceBook }]
+    };
+    const listing = await Book.findOne(query);
+    const request = await BookRequest.create({
+        student: req.user._id, academicBook: academicBook._id,
+        college: academicBook.college, degree: academicBook.degree, course: academicBook.course,
+        academicYear: academicBook.academicYear, year: academicBook.year, semester: academicBook.semester,
+        ...(listing ? { status: "Matched", matchedBook: listing._id, matchedAt: new Date() } : {})
+    });
+    res.status(201).json({ success: true, data: { request: {
+        id: String(request._id), status: request.status, academicBookId: String(academicBook._id),
+        title: academicBook.title, matchedBook: listing ? publicBook(await Book.findById(listing._id).populate("owner", "username city college accountType shopName").lean({ getters: true })) : null
+    } } });
+}));
+
+router.get("/me/academic-requests", requireMobileAuth, asyncRoute(async (req, res) => {
+    const requests = await BookRequest.find({ student: req.user._id }).populate("academicBook")
+        .populate({ path: "matchedBook", populate: { path: "owner", select: "username city college accountType shopName" } })
+        .sort({ createdAt: -1 }).lean({ getters: true });
+    res.json({ success: true, data: { requests: requests.map(item => ({
+        id: String(item._id), status: item.status, createdAt: item.createdAt,
+        academicBook: item.academicBook ? {
+            id: String(item.academicBook._id), subject: item.academicBook.subject,
+            subjectCode: item.academicBook.subjectCode, title: item.academicBook.title
+        } : null,
+        matchedBook: item.matchedBook ? publicBook(item.matchedBook) : null
+    })) } });
+}));
+
+router.get("/me/academic-books", requireMobileAuth, asyncRoute(async (req, res) => {
+    const books = await StudentBook.find({ student: req.user._id }).populate("book").populate("academicBook").sort({ purchasedAt: -1 }).lean({ getters: true });
+    res.json({ success: true, data: { books: books.map(item => ({
+        id: String(item._id), status: item.status, titleSnapshot: item.titleSnapshot,
+        authorSnapshot: item.authorSnapshot, pricePaid: item.pricePaid,
+        purchasedAt: item.purchasedAt,
+        book: item.book ? publicBook(item.book) : null,
+        academicBook: item.academicBook ? { id: String(item.academicBook._id), subject: item.academicBook.subject, subjectCode: item.academicBook.subjectCode, title: item.academicBook.title } : null,
+        relistedBookId: item.relistedBook ? String(item.relistedBook) : null
+    })) } });
+}));
+
+router.post("/me/academic-books/:id/relist", requireMobileAuth, asyncRoute(async (req, res) => {
+    if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ success: false, message: "Invalid owned-book ID." });
+    const owned = await StudentBook.findOne({ _id: req.params.id, student: req.user._id, status: "Owned" }).populate("book").populate("academicBook");
+    if (!owned || !owned.book || !owned.academicBook) return res.status(404).json({ success: false, message: "This purchased book cannot be relisted." });
+    if (["Available", "Reserved"].includes(owned.book.status)) return res.status(409).json({ success: false, message: "This book already has an active listing." });
+    const old = owned.book;
+    const book = await Book.create({
+        title: old.title, author: old.author, description: old.description, price: old.price,
+        condition: old.condition, category: old.category, image: old.image, images: old.images,
+        academicBook: owned.academicBook._id, owner: req.user._id, sellerType: "student", stock: 1, status: "Available"
+    });
+    owned.status = "Relisted";
+    owned.relistedBook = book._id;
+    owned.relistedAt = new Date();
+    await owned.save();
+    res.status(201).json({ success: true, data: { book: publicBook(await Book.findById(book._id).populate("owner", "username city college accountType shopName").lean({ getters: true })) } });
+}));
 
 router.get("/admin/dashboard", requireMobileAuth, requireAdmin, asyncRoute(async (req, res) => {
     const [bookCount, userCount, orderCount, soldCount, paidOrders] = await Promise.all([
