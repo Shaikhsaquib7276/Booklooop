@@ -787,4 +787,57 @@ router.post("/exchanges/:id/confirm", requireMobileAuth, asyncRoute(async (req, 
     res.json({ success: true, data: { exchange: publicExchange(exchange) } });
 }));
 
+
+router.get("/admin/dashboard", requireMobileAuth, requireAdmin, asyncRoute(async (req, res) => {
+    const [bookCount, userCount, orderCount, soldCount, paidOrders] = await Promise.all([
+        Book.countDocuments(), User.countDocuments(), Order.countDocuments(),
+        Book.countDocuments({ status: "Sold" }), Order.find({ status: "paid" }).select("amount").lean()
+    ]);
+    const revenue = paidOrders.reduce((sum, order) => sum + Number(order.amount || 0), 0) / 100;
+    res.json({ success: true, data: { bookCount, userCount, orderCount, soldCount, revenue } });
+}));
+
+router.get("/admin/books", requireMobileAuth, requireAdmin, asyncRoute(async (req, res) => {
+    const books = await Book.find({}).populate("owner", "username city college accountType shopName")
+        .sort({ createdAt: -1 }).limit(200).lean({ getters: true });
+    res.json({ success: true, data: { books: books.map(publicBook) } });
+}));
+
+router.delete("/admin/books/:id", requireMobileAuth, requireAdmin, asyncRoute(async (req, res) => {
+    if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ success: false, message: "Invalid book ID." });
+    const book = await Book.findById(req.params.id);
+    if (!book) return res.status(404).json({ success: false, message: "Book not found." });
+    await BookRequest.updateMany({ matchedBook: book._id, status: "Matched" }, { $set: { status: "Open", matchedBook: null, matchedAt: null } });
+    await BookRequest.updateMany({ matchedBook: book._id }, { $unset: { matchedBook: 1, matchedAt: 1 }, $set: { status: "Open" } });
+    await Book.deleteOne({ _id: book._id });
+    await Reservation.deleteMany({ book: book._id });
+    res.json({ success: true, message: "Book listing deleted." });
+}));
+
+router.get("/admin/users", requireMobileAuth, requireAdmin, asyncRoute(async (req, res) => {
+    const users = await User.find({}).sort({ createdAt: -1 }).limit(300).lean();
+    res.json({ success: true, data: { users: users.map(user => ({ ...publicUser(user), isActive: user.isActive !== false, createdAt: user.createdAt })) } });
+}));
+
+router.put("/admin/users/:id/toggle", requireMobileAuth, requireAdmin, asyncRoute(async (req, res) => {
+    if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ success: false, message: "Invalid user ID." });
+    if (String(req.user._id) === String(req.params.id)) return res.status(400).json({ success: false, message: "You cannot suspend your own admin account." });
+    const user = await User.findById(req.params.id);
+    if (!user) return res.status(404).json({ success: false, message: "User not found." });
+    user.isActive = user.isActive === false;
+    await user.save();
+    res.json({ success: true, data: { user: { ...publicUser(user), isActive: user.isActive } } });
+}));
+
+router.get("/admin/orders", requireMobileAuth, requireAdmin, asyncRoute(async (req, res) => {
+    const orders = await Order.find({}).populate("buyer", "username email").sort({ createdAt: -1 }).limit(300).lean();
+    res.json({ success: true, data: { orders: orders.map(order => ({
+        id: String(order._id), amountPaise: order.amount, amountRupees: Number((order.amount / 100).toFixed(2)),
+        currency: order.currency, status: order.status, paymentProvider: order.paymentProvider,
+        createdAt: order.createdAt, paidAt: order.paidAt || null,
+        buyer: order.buyer ? { id: String(order.buyer._id), username: order.buyer.username, email: order.buyer.email } : null,
+        items: (order.items || []).map(item => ({ bookId: String(item.book), title: item.title, price: item.price }))
+    })) } });
+}));
+
 module.exports = router;
