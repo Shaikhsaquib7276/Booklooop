@@ -11,6 +11,7 @@ const MobileRefreshToken = require("../models/MobileRefreshToken");
 const Reservation = require("../models/Reservation");
 const BookExchange = require("../models/BookExchange");
 const Notification = require("../models/Notification");
+const Order = require("../models/Order");
 const { storage } = require("../cloudConfig/cloudinary");
 const { userSchema, bookSchema } = require("../schemas");
 const { verifyFirebasePhoneToken } = require("../controller/authController");
@@ -622,6 +623,26 @@ router.post("/reservations/:id/respond", requireMobileAuth, asyncRoute(async (re
     }
     await reservation.save();
     res.json({ success: true, data: { reservation: publicReservation(reservation) } });
+}));
+
+
+router.get("/me/orders", requireMobileAuth, asyncRoute(async (req, res) => {
+    const orders = await Order.find({ buyer: req.user._id }).sort({ createdAt: -1 }).limit(100).lean();
+    res.json({ success: true, data: { orders: orders.map(order => ({
+        id: String(order._id),
+        amountPaise: order.amount,
+        amountRupees: Number((order.amount / 100).toFixed(2)),
+        currency: order.currency,
+        status: order.status,
+        paymentProvider: order.paymentProvider,
+        createdAt: order.createdAt,
+        paidAt: order.paidAt || null,
+        items: (order.items || []).map(item => ({
+            bookId: String(item.book),
+            title: item.title,
+            price: item.price
+        }))
+    })) } });
 }));
 
 router.get("/notifications", requireMobileAuth, asyncRoute(async (req, res) => {
