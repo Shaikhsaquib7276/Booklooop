@@ -645,4 +645,125 @@ router.put("/notifications/read-all", requireMobileAuth, asyncRoute(async (req, 
     res.json({ success: true, message: "All notifications marked as read." });
 }));
 
+
+function publicExchange(exchange) {
+    return {
+        id: String(exchange._id),
+        status: exchange.status,
+        proposerConfirmed: Boolean(exchange.proposerConfirmed),
+        recipientConfirmed: Boolean(exchange.recipientConfirmed),
+        completedAt: exchange.completedAt || null,
+        createdAt: exchange.createdAt || null,
+        offeredBook: exchange.offeredBook && typeof exchange.offeredBook === "object" ? publicBook(exchange.offeredBook) : String(exchange.offeredBook),
+        requestedBook: exchange.requestedBook && typeof exchange.requestedBook === "object" ? publicBook(exchange.requestedBook) : String(exchange.requestedBook),
+        proposer: exchange.proposer && typeof exchange.proposer === "object" ? publicUser(exchange.proposer) : String(exchange.proposer),
+        recipient: exchange.recipient && typeof exchange.recipient === "object" ? publicUser(exchange.recipient) : String(exchange.recipient)
+    };
+}
+
+router.get("/exchange", requireMobileAuth, asyncRoute(async (req, res) => {
+    const books = await Book.find({
+        owner: { $exists: true, $ne: req.user._id },
+        sellerType: { $ne: "shop" },
+        ...availableBookFilter()
+    }).populate("owner", "username city college accountType shopName").sort({ createdAt: -1 }).limit(60).lean({ getters: true });
+    const myBooks = await Book.find({
+        owner: req.user._id,
+        sellerType: { $ne: "shop" },
+        ...availableBookFilter()
+    }).sort({ createdAt: -1 }).lean({ getters: true });
+    res.json({ success: true, data: { books: books.map(publicBook), myBooks: myBooks.map(publicBook) } });
+}));
+
+router.get("/me/exchanges", requireMobileAuth, asyncRoute(async (req, res) => {
+    const exchanges = await BookExchange.find({ $or: [{ proposer: req.user._id }, { recipient: req.user._id }] })
+        .populate("offeredBook").populate("requestedBook")
+        .populate("proposer", "username college city").populate("recipient", "username college city")
+        .sort({ updatedAt: -1 });
+    res.json({ success: true, data: { exchanges: exchanges.map(publicExchange) } });
+}));
+
+router.post("/exchanges", requireMobileAuth, asyncRoute(async (req, res) => {
+    const { requestedBookId, offeredBookId } = req.body;
+    if (!mongoose.isValidObjectId(requestedBookId) || !mongoose.isValidObjectId(offeredBookId) || String(requestedBookId) === String(offeredBookId)) {
+        return res.status(400).json({ success: false, message: "Choose two different valid books." });
+    }
+    const [requested, offered] = await Promise.all([Book.findById(requestedBookId), Book.findById(offeredBookId)]);
+    if (!requested || !offered) return res.status(404).json({ success: false, message: "One or both books were not found." });
+    const isAvailable = book => (book.status === "Available" || !book.status) && Number(book.stock ?? 1) > 0;
+    if (!isAvailable(requested) || !isAvailable(offered)) return res.status(409).json({ success: false, message: "Both books must be available." });
+    if (!offered.owner?.equals(req.user._id) || offered.sellerType === "shop") return res.status(403).json({ success: false, message: "You can only offer your own student listing." });
+    if (!requested.owner || requested.owner.equals(req.user._id) || requested.sellerType === "shop") return res.status(400).json({ success: false, message: "Choose another student's listing." });
+    const active = await BookExchange.findOne({
+        status: { $in: ["Pending", "Accepted"] },
+        $or: [{ offeredBook: offered._id }, { requestedBook: offered._id }, { offeredBook: requested._id }, { requestedBook: requested._id }]
+    });
+    if (active) return res.status(409).json({ success: false, message: "A selected book is already in an active exchange." });
+    const exchange = await BookExchange.create({ offeredBook: offered._id, requestedBook: requested._id, proposer: req.user._id, recipient: requested.owner });
+    res.status(201).json({ success: true, data: { exchange: publicExchange(exchange) } });
+}));
+
+router.post("/exchanges/:id/respond", requireMobileAuth, asyncRoute(async (req, res) => {
+    if (!mongoose.isValidObjectId(req.params.id) || !["accept", "reject"].includes(req.body.action)) return res.status(400).json({ success: false, message: "Invalid exchange action." });
+    const exchange = await BookExchange.findById(req.params.id);
+    if (!exchange) return res.status(404).json({ success: false, message: "Exchange not found." });
+    if (!exchange.recipient.equals(req.user._id)) return res.status(403).json({ success: false, message: "Only the requested book owner can respond." });
+    if (exchange.status !== "Pending") return res.status(409).json({ success: false, message: "This offer is no longer pending." });
+    if (req.body.action === "reject") {
+        exchange.status = "Rejected";
+        await exchange.save();
+        return res.json({ success: true, data: { exchange: publicExchange(exchange) } });
+    }
+    const [offered, requested] = await Promise.all([Book.findById(exchange.offeredBook), Book.findById(exchange.requestedBook)]);
+    const valid = book => book && (book.status === "Available" || !book.status) && Number(book.stock ?? 1) > 0;
+    if (!valid(offered) || !valid(requested) || !offered.owner?.equals(exchange.proposer) || !requested.owner?.equals(exchange.recipient)) {
+        return res.status(409).json({ success: false, message: "One of the books is no longer available." });
+    }
+    offered.status = "Reserved";
+    requested.status = "Reserved";
+    await Promise.all([offered.save(), requested.save()]);
+    exchange.status = "Accepted";
+    exchange.proposerConfirmed = false;
+    exchange.recipientConfirmed = false;
+    await exchange.save();
+    res.json({ success: true, data: { exchange: publicExchange(exchange) } });
+}));
+
+router.post("/exchanges/:id/cancel", requireMobileAuth, asyncRoute(async (req, res) => {
+    if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ success: false, message: "Invalid exchange ID." });
+    const exchange = await BookExchange.findById(req.params.id);
+    if (!exchange) return res.status(404).json({ success: false, message: "Exchange not found." });
+    if (!exchange.proposer.equals(req.user._id) || exchange.status !== "Pending") return res.status(403).json({ success: false, message: "Only your pending offer can be cancelled." });
+    exchange.status = "Cancelled";
+    await exchange.save();
+    res.json({ success: true, data: { exchange: publicExchange(exchange) } });
+}));
+
+router.post("/exchanges/:id/confirm", requireMobileAuth, asyncRoute(async (req, res) => {
+    if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ success: false, message: "Invalid exchange ID." });
+    const exchange = await BookExchange.findById(req.params.id);
+    if (!exchange) return res.status(404).json({ success: false, message: "Exchange not found." });
+    if (exchange.status !== "Accepted" || (!exchange.proposer.equals(req.user._id) && !exchange.recipient.equals(req.user._id))) {
+        return res.status(403).json({ success: false, message: "You cannot confirm this exchange." });
+    }
+    if (exchange.proposer.equals(req.user._id)) exchange.proposerConfirmed = true;
+    else exchange.recipientConfirmed = true;
+    if (exchange.proposerConfirmed && exchange.recipientConfirmed) {
+        const [offered, requested] = await Promise.all([Book.findById(exchange.offeredBook), Book.findById(exchange.requestedBook)]);
+        if (!offered || !requested || offered.status !== "Reserved" || requested.status !== "Reserved" ||
+            !offered.owner?.equals(exchange.proposer) || !requested.owner?.equals(exchange.recipient)) {
+            return res.status(409).json({ success: false, message: "Book ownership or availability changed; exchange cannot complete." });
+        }
+        offered.owner = exchange.recipient;
+        requested.owner = exchange.proposer;
+        offered.status = "Available";
+        requested.status = "Available";
+        await Promise.all([offered.save(), requested.save()]);
+        exchange.status = "Completed";
+        exchange.completedAt = new Date();
+    }
+    await exchange.save();
+    res.json({ success: true, data: { exchange: publicExchange(exchange) } });
+}));
+
 module.exports = router;
