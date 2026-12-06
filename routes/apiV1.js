@@ -8,6 +8,9 @@ const User = require("../models/user");
 const Book = require("../models/Book");
 const AcademicBook = require("../models/AcademicBook");
 const MobileRefreshToken = require("../models/MobileRefreshToken");
+const Reservation = require("../models/Reservation");
+const BookExchange = require("../models/BookExchange");
+const Notification = require("../models/Notification");
 const { storage } = require("../cloudConfig/cloudinary");
 const { userSchema, bookSchema } = require("../schemas");
 const { verifyFirebasePhoneToken } = require("../controller/authController");
@@ -506,5 +509,140 @@ router.get("/nearby-books", asyncRoute(async (req, res) => {
 // are always checked by BookLoop's backend; the Android client never receives secrets.
 router.post("/payments/razorpay/order", requireMobileAuth, paymentController.createOrder);
 router.post("/payments/razorpay/verify", requireMobileAuth, paymentController.verifyPayment);
+
+
+function requireAdmin(req, res, next) {
+    if (req.user?.role !== "admin") {
+        return res.status(403).json({ success: false, message: "Administrator access is required." });
+    }
+    next();
+}
+
+function publicReservation(item) {
+    return {
+        id: String(item._id),
+        status: item.status,
+        createdAt: item.createdAt,
+        book: item.book && typeof item.book === "object" ? publicBook(item.book) : String(item.book),
+        buyer: item.buyer && typeof item.buyer === "object" ? publicUser(item.buyer) : String(item.buyer),
+        seller: item.seller && typeof item.seller === "object" ? publicUser(item.seller) : String(item.seller)
+    };
+}
+
+router.get("/me/profile", requireMobileAuth, (req, res) => {
+    res.json({ success: true, data: { user: publicUser(req.user) } });
+});
+
+router.put("/me/profile", requireMobileAuth, asyncRoute(async (req, res) => {
+    const allowed = ["username", "email", "phone", "city", "college", "degree", "course", "academicYear", "year", "semester"];
+    for (const key of allowed) {
+        if (req.body[key] !== undefined) {
+            if (typeof req.body[key] !== "string" && !["year", "semester"].includes(key)) {
+                return res.status(400).json({ success: false, message: "Invalid profile field: " + key });
+            }
+        }
+    }
+    const username = clean(req.body.username ?? req.user.username);
+    const email = clean(req.body.email ?? req.user.email).toLowerCase();
+    if (username.length < 3 || username.length > 20 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        return res.status(400).json({ success: false, message: "Enter a valid username and email." });
+    }
+    const duplicate = await User.findOne({
+        _id: { $ne: req.user._id },
+        $or: [{ username }, { email }]
+    }).select("_id");
+    if (duplicate) return res.status(409).json({ success: false, message: "Username or email is already in use." });
+
+    req.user.username = username;
+    req.user.email = email;
+    for (const key of ["phone", "city", "college", "degree", "course", "academicYear"]) {
+        if (req.body[key] !== undefined) req.user[key] = clean(req.body[key]);
+    }
+    for (const key of ["year", "semester"]) {
+        if (req.body[key] !== undefined) {
+            const value = Number(req.body[key]);
+            if (!Number.isInteger(value) || value < 1 || value > (key === "year" ? 10 : 20)) {
+                return res.status(400).json({ success: false, message: "Invalid " + key + " value." });
+            }
+            req.user[key] = value;
+        }
+    }
+    if (req.body.academicSubjects !== undefined) {
+        if (!Array.isArray(req.body.academicSubjects) || req.body.academicSubjects.length > 30) {
+            return res.status(400).json({ success: false, message: "Academic subjects must be an array of at most 30 entries." });
+        }
+        const pairs = req.body.academicSubjects.map(item => ({
+            subject: clean(item?.subject),
+            subjectCode: clean(item?.subjectCode)
+        }));
+        if (pairs.some(item => !item.subject || !item.subjectCode)) {
+            return res.status(400).json({ success: false, message: "Every academic subject needs both a name and subject code." });
+        }
+        req.user.academicSubjects = pairs;
+    }
+    await req.user.save();
+    res.json({ success: true, data: { user: publicUser(req.user) } });
+}));
+
+router.post("/reservations", requireMobileAuth, asyncRoute(async (req, res) => {
+    if (!mongoose.isValidObjectId(req.body.bookId)) return res.status(400).json({ success: false, message: "Valid book ID is required." });
+    const book = await Book.findById(req.body.bookId);
+    if (!book) return res.status(404).json({ success: false, message: "Book not found." });
+    if (!book.owner || book.owner.equals(req.user._id)) return res.status(400).json({ success: false, message: "You cannot reserve your own book." });
+    if (book.status !== "Available" || Number(book.stock ?? 1) < 1) return res.status(409).json({ success: false, message: "This book is no longer available." });
+    const existing = await Reservation.findOne({ book: book._id, buyer: req.user._id });
+    if (existing) return res.status(409).json({ success: false, message: "You have already requested this book.", data: { reservation: publicReservation(existing) } });
+    const reservation = await Reservation.create({ book: book._id, buyer: req.user._id, seller: book.owner });
+    res.status(201).json({ success: true, data: { reservation: publicReservation(reservation) } });
+}));
+
+router.get("/me/reservations", requireMobileAuth, asyncRoute(async (req, res) => {
+    const [sent, received] = await Promise.all([
+        Reservation.find({ buyer: req.user._id }).populate("book").populate("buyer").populate("seller").sort({ createdAt: -1 }),
+        Reservation.find({ seller: req.user._id }).populate("book").populate("buyer").populate("seller").sort({ createdAt: -1 })
+    ]);
+    res.json({ success: true, data: { sent: sent.map(publicReservation), received: received.map(publicReservation) } });
+}));
+
+router.post("/reservations/:id/respond", requireMobileAuth, asyncRoute(async (req, res) => {
+    if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ success: false, message: "Invalid reservation ID." });
+    if (!["accept", "reject"].includes(req.body.action)) return res.status(400).json({ success: false, message: "Action must be accept or reject." });
+    const reservation = await Reservation.findById(req.params.id).populate("book");
+    if (!reservation || !reservation.book) return res.status(404).json({ success: false, message: "Reservation not found." });
+    if (!reservation.seller.equals(req.user._id)) return res.status(403).json({ success: false, message: "Only the seller can respond." });
+    if (reservation.status !== "Pending") return res.status(409).json({ success: false, message: "Reservation has already been processed." });
+    if (req.body.action === "accept") {
+        if (reservation.book.status !== "Available") return res.status(409).json({ success: false, message: "Book is no longer available." });
+        reservation.book.status = "Reserved";
+        await reservation.book.save();
+        reservation.status = "Accepted";
+        await Reservation.updateMany({ book: reservation.book._id, status: "Pending", _id: { $ne: reservation._id } }, { $set: { status: "Rejected" } });
+    } else {
+        reservation.status = "Rejected";
+    }
+    await reservation.save();
+    res.json({ success: true, data: { reservation: publicReservation(reservation) } });
+}));
+
+router.get("/notifications", requireMobileAuth, asyncRoute(async (req, res) => {
+    const notifications = await Notification.find({ recipient: req.user._id }).sort({ createdAt: -1 }).limit(100).lean();
+    const unreadCount = await Notification.countDocuments({ recipient: req.user._id, readAt: null });
+    res.json({ success: true, data: { notifications: notifications.map(item => ({
+        id: String(item._id), type: item.type, title: item.title, message: item.message,
+        link: item.link, readAt: item.readAt, createdAt: item.createdAt
+    })), unreadCount } });
+}));
+
+router.put("/notifications/:id/read", requireMobileAuth, asyncRoute(async (req, res) => {
+    if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ success: false, message: "Invalid notification ID." });
+    const result = await Notification.updateOne({ _id: req.params.id, recipient: req.user._id, readAt: null }, { $set: { readAt: new Date() } });
+    if (!result.matchedCount) return res.status(404).json({ success: false, message: "Notification not found." });
+    res.json({ success: true, message: "Notification marked as read." });
+}));
+
+router.put("/notifications/read-all", requireMobileAuth, asyncRoute(async (req, res) => {
+    await Notification.updateMany({ recipient: req.user._id, readAt: null }, { $set: { readAt: new Date() } });
+    res.json({ success: true, message: "All notifications marked as read." });
+}));
 
 module.exports = router;
